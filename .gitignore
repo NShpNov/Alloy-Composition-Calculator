@@ -3,4 +3,7 @@ __pycache__
 *.ico
 alloys.json
 user_data.json
+build/
+*.pyd
+*.so
 build

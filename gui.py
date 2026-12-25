@@ -11,14 +11,18 @@ import json
 import queue
 import re
 import threading
+from copy import deepcopy
 from tkinter import filedialog
 from pathlib import Path
 import math
 import customtkinter as ctk
 
 from parcer import ScanCancelled, update_alloys as refresh_alloys_data
-from logic.crucible import expand_batch_usage, pack_batches_into_crucibles
-from logic.optimization import calculate_max_composition_amount
+from logic.native import (
+	expand_batch_usage,
+	pack_batches_into_crucibles,
+	calculate_max_composition_amount,
+)
 from PIL import Image, ImageTk
 from pathlib import Path
 import sys
@@ -1457,6 +1461,7 @@ class RecursiveAlloyWindow(ctk.CTkToplevel):
 		self.target_amount = target_amount
 		self.fields = {}
 		self.recursive_windows = []
+		self.calculation_queue = None
 		self.title(f"Recursive alloying: {self.alloy_name}")
 		self.geometry("550x700")
 		self.minsize(550, 600)
@@ -1542,9 +1547,10 @@ class RecursiveAlloyWindow(ctk.CTkToplevel):
 		ctk.CTkCheckBox(
 			self.action_bar, text="Recursive alloying", variable=self.recursive_var,
 		).grid(row=2, column=0, columnspan=2, pady=5, sticky="w")
-		ctk.CTkButton(
+		self.calculate_button = ctk.CTkButton(
 			self.action_bar, text="Calculate", command=self.calculate, width=120,
-		).grid(row=0, column=1, padx=8)
+		)
+		self.calculate_button.grid(row=0, column=1, padx=8)
 		self.result = ctk.CTkTextbox(self, height=190)
 		self.result.grid(row=3, column=0, padx=20, pady=(0, 12), sticky="ew")
 
@@ -1617,23 +1623,6 @@ class RecursiveAlloyWindow(ctk.CTkToplevel):
 			f"{ingots} ingots ({percentage}%)"
 		)
 
-	def append_crucible_output(self, lines, usage):
-		inventory = expand_batch_usage(usage)
-		percentages = {
-			name: (float(data["min"]) / 100, float(data["max"]) / 100)
-			for name, data in self.alloy["components"].items()
-		}
-		loads = pack_batches_into_crucibles(inventory, percentages)
-		lines.extend(("", "Crucible loads (maximum 4608 units):"))
-		for index, load in enumerate(loads, start=1):
-			load_total = load["total"]
-			lines.append(f"Load {index} ({load_total:g} units):")
-			for name, batches in load["metals"].items():
-				component_total = sum(size * count for size, count in batches.items())
-				lines.append("  " + self.component_line(
-					name, component_total, load_total, batches
-				))
-
 	def change_amount_unit(self, unit):
 		if unit == getattr(self, "amount_unit", unit):
 			self.amount_unit = unit
@@ -1669,40 +1658,112 @@ class RecursiveAlloyWindow(ctk.CTkToplevel):
 					),
 					"split": fields["split"].get(),
 				}
-			result_amount, contributions, usage = calculate_max_composition_amount(
-				self.alloys, self.alloy_id, limits, batch_limits,
-				minimum_amount=amount, priorities=priorities, return_usage=True,
-			)
-			lines = self.alloy_info_lines()
-			lines.extend([
-				f"{result_amount:g} units of alloy or {result_amount / 144:g} ingots",
-				"",
-			])
-			lines.extend(
-				self.component_output_line(name, value, result_amount, usage.get(name, {}))
-				for name, value in contributions.items()
-			)
-			if self.crucible_var.get():
-				self.append_crucible_output(lines, usage)
-			self.result.delete("1.0", "end")
-			self.result.insert("1.0", "\n".join(lines))
-			if self.recursive_var.get():
-				for window in self.recursive_windows:
-					if window.winfo_exists():
-						window.destroy()
-				self.recursive_windows = []
-				for name, value in contributions.items():
-					nested_id = next(
-						(recipe_id for recipe_id, alloy in self.alloys.items()
-						 if alloy.get("result") == name), None
-					)
-					if nested_id:
-						self.recursive_windows.append(
-							RecursiveAlloyWindow(self, self.alloys, self.colors, nested_id, value)
-						)
 		except (ValueError, TypeError) as error:
 			self.result.delete("1.0", "end")
 			self.result.insert("1.0", str(error))
+			return
+
+		calculation_args = {
+			"alloys": deepcopy(self.alloys),
+			"alloy_name": self.alloy_id,
+			"absolute_limits": limits,
+			"batch_limits": batch_limits,
+			"minimum_amount": amount,
+			"priorities": priorities,
+			"return_usage": True,
+		}
+		include_crucibles = bool(self.crucible_var.get())
+		open_recursive = bool(self.recursive_var.get())
+		self.calculation_queue = queue.Queue(maxsize=1)
+		self.calculate_button.configure(state="disabled")
+		self.result.delete("1.0", "end")
+		self.result.insert("1.0", "Calculating...")
+		threading.Thread(
+			target=self._calculate_in_background,
+			args=(calculation_args, include_crucibles),
+			daemon=True,
+		).start()
+		self.after(
+			50, lambda: self._poll_calculation(open_recursive, include_crucibles)
+		)
+
+	def _calculate_in_background(self, calculation_args, include_crucibles):
+		try:
+			result_amount, contributions, usage = calculate_max_composition_amount(
+				**calculation_args
+			)
+			loads = []
+			if include_crucibles:
+				recipe = calculation_args["alloys"][self.alloy_id]["components"]
+				percentages = {
+					name: (float(data["min"]) / 100, float(data["max"]) / 100)
+					for name, data in recipe.items()
+				}
+				loads = pack_batches_into_crucibles(
+					expand_batch_usage(usage), percentages
+				)
+			self.calculation_queue.put(
+				("success", result_amount, contributions, usage, loads)
+			)
+		except Exception as error:
+			self.calculation_queue.put(("error", str(error)))
+
+	def _poll_calculation(self, open_recursive, include_crucibles):
+		if not self.winfo_exists():
+			return
+		try:
+			result = self.calculation_queue.get_nowait()
+		except queue.Empty:
+			self.after(
+				50, lambda: self._poll_calculation(open_recursive, include_crucibles)
+			)
+			return
+
+		self.calculate_button.configure(state="normal")
+		if result[0] == "error":
+			self.result.delete("1.0", "end")
+			self.result.insert("1.0", result[1])
+			return
+
+		_, result_amount, contributions, usage, loads = result
+		lines = self.alloy_info_lines()
+		lines.extend([
+			f"{result_amount:g} units of alloy or {result_amount / 144:g} ingots",
+			"",
+		])
+		lines.extend(
+			self.component_output_line(name, value, result_amount, usage.get(name, {}))
+			for name, value in contributions.items()
+		)
+		if include_crucibles:
+			self.append_crucible_output(lines, loads)
+		self.result.delete("1.0", "end")
+		self.result.insert("1.0", "\n".join(lines))
+		if open_recursive:
+			for window in self.recursive_windows:
+				if window.winfo_exists():
+					window.destroy()
+			self.recursive_windows = []
+			for name, value in contributions.items():
+				nested_id = next(
+					(recipe_id for recipe_id, alloy in self.alloys.items()
+					 if alloy.get("result") == name), None
+				)
+				if nested_id:
+					self.recursive_windows.append(
+						RecursiveAlloyWindow(self, self.alloys, self.colors, nested_id, value)
+					)
+
+	def append_crucible_output(self, lines, loads):
+		lines.extend(("", "Crucible loads (maximum 4608 units):"))
+		for index, load in enumerate(loads, start=1):
+			load_total = load["total"]
+			lines.append(f"Load {index} ({load_total:g} units):")
+			for name, batches in load["metals"].items():
+				component_total = sum(size * count for size, count in batches.items())
+				lines.append("  " + self.component_line(
+					name, component_total, load_total, batches
+				))
 
 	def close(self):
 		for window in self.recursive_windows:

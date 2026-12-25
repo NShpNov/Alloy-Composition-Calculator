@@ -1,4 +1,4 @@
-# Alloy Composition Calculator 
+# Alloy Composition Calculator — C++ Prototype
 <p align="center">
   <img src="icon.png" alt="icon" width="150">
 </p>
@@ -22,28 +22,93 @@ In this project, a **batch** is any item containing a meltable metal. For exampl
 - Save recipes and revisit recent calculations.
 
 
+This is an isolated prototype of the calculator. The GUI and recipe parser remain
+in Python; composition calculations, batch optimization, and crucible packing are
+implemented in C++ and exposed to Python through pybind11. Both MILP workflows
+use HiGHS.
+
+Calculations in recursive-alloy windows run in background workers. Independent
+windows can solve concurrently; the native extension releases Python's GIL while
+HiGHS solves each MILP, and GUI updates remain on Tk's main thread.
+
 ## Requirements
 
 - **Python 3.10** or newer
-- `numpy`
-- `scipy`
 - `customtkinter`
+- `Pillow`
+- CMake 3.20 or newer
+- A C++17 compiler compatible with the selected Python installation
+- Git and an internet connection for the initial CMake dependency download
 
 ## Installation
 
-Set up a virtual environment and install the dependencies:
+Set up a virtual environment and install the Python GUI dependencies:
 
 ```bash
 python -m pip install -r requirements.txt
 ```
 
+Configure and build the native module from this directory:
+
+```bash
+cmake -S . -B build -DPython_EXECUTABLE="$(python -c 'import sys; print(sys.executable)')"
+cmake --build build --config Release
+```
+
+The built Python extension is written next to the Python wrapper in `logic/`,
+so it can be found even if your IDE uses a non-default CMake build directory.
+
+CMake downloads the pinned pybind11 and HiGHS sources on the first configure.
+On Windows, install a C++ build toolchain (for example, Visual Studio Build
+Tools with the Desktop development with C++ workload) and use the same Python
+installation for CMake and the GUI.
+
+If HiGHS is installed separately and provides a CMake package, configure with
+`-DALLOY_USE_SYSTEM_HIGHS=ON` instead of fetching it. The pybind11 dependency is
+still fetched by CMake.
+
 ## Run the Calculator
 
-Start the application with:
+On Windows, double-click `launch.bat`. It finds a Python installation with the
+GUI dependencies, configures CMake to use that exact interpreter, builds the
+native module, and starts the application. The first run downloads HiGHS and
+pybind11 through CMake and may take a while. Later runs reuse the build.
+
+To select a particular Python interpreter, set `ALLOY_PYTHON_EXE` before
+launching the batch file. For example, from PowerShell:
+
+```bash
+$env:ALLOY_PYTHON_EXE = (Resolve-Path .\.venv\Scripts\python.exe).Path
+.\launch.bat
+```
+
+To configure and build without opening the GUI, run `launch.bat --build-only`.
+
+The equivalent manual Python command, after building the native module, is:
 
 ```bash
 python launch.py
 ```
+
+Run the focused native-backend tests with:
+
+```bash
+python -m unittest discover -s tests
+```
+
+Benchmark the native solver at a larger target and compare explicit HiGHS
+thread counts:
+
+```bash
+python benchmarks/benchmark_native.py --target-ingots 5000 --repeat 3 --threads 1
+python benchmarks/benchmark_native.py --target-ingots 5000 --repeat 3 --threads 4
+python benchmarks/benchmark_native.py --target-ingots 5000 --repeat 3 --threads 4 --parallel off
+```
+
+Omit `--threads` to use the HiGHS default. `--threads` sets
+`ALLOY_HIGHS_THREADS`; `--parallel` selects the HiGHS MIP parallel mode.
+This prototype pins HiGHS 1.16.1, where MIP branch-and-bound can use multiple
+threads; benchmark both modes because parallelism may not help every model.
 
 The application reads recipe data from `alloys.json` and the color palette from `colors.json`. User favorites and calculation history are stored in `user_data.json`.
 
@@ -59,6 +124,7 @@ This parcer is made specifically for the TFG-Modern modpack, but it ***may*** al
 
 Parser also attempts to resolve readable English names for metals and alloys.
 
+The parser remains Python-only and can be run without building the C++ module.
 Running it from CLI requires the path to the instance root:
 
 ```bash

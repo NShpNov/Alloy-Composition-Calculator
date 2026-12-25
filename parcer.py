@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+BASE_DIR = Path(__file__).resolve().parent
+
 
 ALLOY_TYPE = "tfc:alloy"
 
@@ -821,8 +823,7 @@ def main() -> int:
     if not instance.exists():
         print(f"[ERROR] Path does not exist: {instance}")
         return 1
-    script_dir = Path(__file__).parent.resolve()
-    output_path = script_dir / "alloys.json"
+    output_path = BASE_DIR / "alloys.json"
 
     print("=" * 60)
     print("TFC Alloy Extractor")
